@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
 
 from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.lovelace.resources import ResourceStorageCollection
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.event import async_call_later
 
 from custom_components.birdnet_go.const import FRONTEND_JS_MODULES, FRONTEND_URL_BASE
 
@@ -28,29 +27,28 @@ class JSModuleRegistration:
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize the registrar (Lovelace data is fetched on demand)."""
         self.hass = hass
-        self.lovelace = None
 
     async def async_register(self) -> None:
         """Register the static path and, in storage mode, the resource."""
         await self._async_register_path()
-        # Fetched here, not cached at __init__ time — hass.data["lovelace"]
-        # may not exist yet when the registrar is constructed.
-        self.lovelace = self.hass.data.get("lovelace")
-        # LovelaceData's field is `resource_mode`, not `mode` — confirmed
-        # against homeassistant/components/lovelace/__init__.py. Guessing
-        # "mode" here silently skipped resource registration on 2026-08-26
-        # (getattr fell through to None every time, no error logged).
-        mode = getattr(self.lovelace, "resource_mode", None)
-        if mode == "storage":
-            await self._async_wait_for_lovelace_resources()
-        else:
+        lovelace = self.hass.data.get("lovelace")
+        # Older Home Assistant releases store Lovelace data as a dictionary.
+        resources = (
+            lovelace.get("resources")
+            if isinstance(lovelace, dict)
+            else getattr(lovelace, "resources", None)
+        )
+        if not isinstance(resources, ResourceStorageCollection):
             _LOGGER.debug(
-                "Lovelace is not in storage mode (resource_mode=%s) — add "
-                "the %s/%s resource by hand",
-                mode,
+                "Lovelace resource storage is unavailable; add the %s/%s resource by hand",
                 FRONTEND_URL_BASE,
                 FRONTEND_JS_MODULES[0]["filename"],
             )
+            return
+
+        # Load saved items before the first dashboard requests its modules.
+        await resources.async_get_info()
+        await self._async_register_modules(resources)
 
     async def _async_register_path(self) -> None:
         """Serve custom_components/birdnet_go/frontend/ at FRONTEND_URL_BASE."""
@@ -63,23 +61,12 @@ class JSModuleRegistration:
             # Already registered (e.g. config entry reload) — not an error.
             _LOGGER.debug("Static path %s already registered", FRONTEND_URL_BASE)
 
-    async def _async_wait_for_lovelace_resources(self) -> None:
-        """Storage-mode resources load asynchronously; poll until ready."""
-
-        async def _check_loaded(_now: Any) -> None:
-            if self.lovelace.resources.loaded:
-                await self._async_register_modules()
-            else:
-                async_call_later(self.hass, 5, _check_loaded)
-
-        await _check_loaded(None)
-
-    async def _async_register_modules(self) -> None:
+    async def _async_register_modules(
+        self, resources: ResourceStorageCollection
+    ) -> None:
         """Create or version-bump this integration's Lovelace resources."""
         existing = [
-            r
-            for r in self.lovelace.resources.async_items()
-            if r["url"].startswith(FRONTEND_URL_BASE)
+            r for r in resources.async_items() if r["url"].startswith(FRONTEND_URL_BASE)
         ]
 
         for module in FRONTEND_JS_MODULES:
@@ -88,7 +75,7 @@ class JSModuleRegistration:
 
             if match is None:
                 _LOGGER.info("Registering %s v%s", module["name"], module["version"])
-                await self.lovelace.resources.async_create_item(
+                await resources.async_create_item(
                     {"res_type": "module", "url": f"{url}?v={module['version']}"}
                 )
                 continue
@@ -103,7 +90,7 @@ class JSModuleRegistration:
                     current_version,
                     module["version"],
                 )
-                await self.lovelace.resources.async_update_item(
+                await resources.async_update_item(
                     match["id"],
                     {"res_type": "module", "url": f"{url}?v={module['version']}"},
                 )

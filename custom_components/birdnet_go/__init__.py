@@ -9,8 +9,8 @@ from __future__ import annotations
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform
-from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
@@ -37,14 +37,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hosts are configured.
     """
 
-    async def _register_frontend(_event=None) -> None:
-        await JSModuleRegistration(hass).async_register()
-
-    if hass.state is CoreState.running:
-        await _register_frontend()
-    else:
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _register_frontend)
-
+    await JSModuleRegistration(hass).async_register()
     return True
 
 
