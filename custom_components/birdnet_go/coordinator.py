@@ -8,8 +8,8 @@ involved:
 - A long-lived SSE connection to `/api/v2/detections/stream` for the
   real-time "last detection" fields, pushed the instant BirdNET-Go emits one.
 
-Either path calls `async_set_updated_data()` so entities update on whichever
-happens first.
+The REST coordinator publishes polled statistics. SSE notifies entities
+immediately while preserving the REST refresh schedule.
 
 The actual payload → field mapping lives in `parsing.py` as plain functions —
 this module is just the async plumbing (HTTP, SSE, coordinator lifecycle)
@@ -246,4 +246,7 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         new_data = dict(self.data)
         new_data.update(detection_to_fields(detection, self._base_url))
         new_data["available"] = True
-        self.async_set_updated_data(new_data)
+        # async_set_updated_data() reschedules polling on every detection.
+        self.data = new_data
+        self.last_update_success = True
+        self.async_update_listeners()
