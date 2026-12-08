@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.12.4] - 2026-12-08
+
+### Fixed
+- Live detections keep their immediate updates without delaying REST polling.
+  Daily and all-time statistics refresh even on busy stations (#13).
+- The bundled Lovelace card is registered during integration setup. Home
+  Assistant can load it on the first dashboard visit in storage mode (#12).
+
 ## [1.12.3] - 2026-11-05
 
 ### Added
