@@ -222,14 +222,29 @@ class BirdnetGoCard extends HTMLElement {
   setConfig(config) {
     this._config = config || {};
     this._entityIds = null; // force re-resolution on config change
+    this._renderKey = null;
   }
 
   set hass(hass) {
     this._hass = hass;
-    if (!this._entityIds) {
+    if (!this._entityIds || this._registry !== hass.entities) {
+      this._registry = hass.entities;
       this._entityIds = this._resolveEntities(hass);
     }
+
+    // HA publishes every state change to every card. Keep the existing photo
+    // node unless a displayed value, picture URL or language has changed.
+    const key = JSON.stringify([
+      hass.locale?.language,
+      hass.language,
+      Object.entries(this._entityIds).map(([role, id]) => {
+        const state = hass.states[id];
+        return [role, id, state?.state, state?.attributes?.entity_picture];
+      }),
+    ]);
+    if (this.firstElementChild && key === this._renderKey) return;
     this._render();
+    this._renderKey = key;
   }
 
   getCardSize() {
