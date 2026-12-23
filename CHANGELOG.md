@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.12.5] - 2026-12-23
+
+### Fixed
+- The Lovelace card keeps its photo in place when unrelated Home Assistant
+  entities update (#14). Changes to the bird, photo, language or card settings
+  still refresh the display.
+- Daily totals include species beyond the first 30 and restart the query if
+  the date changes during a fetch. Polls preserve concurrent live detections
+  and pick up delayed database writes.
+- After a timeout, all-time statistics retry on the next regular poll with
+  increasing delays. Previously loaded totals remain visible.
+
 ## [1.12.4] - 2026-12-08
 
 ### Fixed
