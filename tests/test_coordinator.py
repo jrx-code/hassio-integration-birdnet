@@ -110,18 +110,27 @@ def test_sse_during_summary_and_disconnect(tmp_path, monkeypatch):
                 )
                 raise TimeoutError
             assert path == module.API_PATH_RECENT
-            return [{"commonName": "Crow", "confidence": 0.96}]
+            return [
+                {
+                    "commonName": "Crow",
+                    "confidence": 0.96,
+                    "timestamp": "2026-01-02T04:05:06+01:00",
+                }
+            ]
 
         monkeypatch.setattr(coordinator, "_get_json", fetch)
         try:
             coordinator.data = await coordinator._async_update_data()  # noqa: SLF001
             assert coordinator.data["last_detection"] == "Sparrow"
             assert coordinator.data["last_detection_confidence"] == 29
-            coordinator._needs_backfill = True  # noqa: SLF001
+            coordinator.data["last_detection_time"] = "2026-01-02T03:04:05Z"
             data = await coordinator._async_update_data()  # noqa: SLF001
             assert data["last_detection"] == "Crow"
             assert data["detections_today"] == 4
             assert calls.count(module.API_PATH_SUMMARY) == 1
+            coordinator.data["last_detection_time"] = "2026-01-02T03:06:00Z"
+            data = await coordinator._async_update_data()  # noqa: SLF001
+            assert data["last_detection"] == "Sparrow"
         finally:
             await coordinator.async_shutdown()
 

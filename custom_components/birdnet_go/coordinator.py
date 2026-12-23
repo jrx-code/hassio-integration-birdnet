@@ -94,7 +94,6 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.data: dict[str, Any] = _empty_data()
 
-        self._needs_backfill = True
         self._sse_task: asyncio.Task | None = None
         self._last_summary_fetch: datetime | None = None
         self._daily_failures = 0
@@ -173,16 +172,23 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "BirdNET-Go summary fetch failed, keeping last values: %s", err
                 )
 
-        # Reconcile missed pushes after a disconnect. Never roll back an SSE
-        # update received while REST requests (especially summary) were pending.
-        if self.data.get("last_detection") is None or self._needs_backfill:
-            try:
-                recent = await self._get_json(API_PATH_RECENT, params={"limit": 1})
-                if recent and self.data is original:
-                    data.update(detection_to_fields(recent[0], self._base_url))
-                    self._needs_backfill = False
-            except (TimeoutError, aiohttp.ClientError) as err:
-                _LOGGER.debug("BirdNET-Go recent fetch failed: %s", err)
+        # A late database commit can skip SSE even on a healthy connection.
+        # Reconcile at each poll without replacing a newer or concurrent push.
+        try:
+            recent = await self._get_json(API_PATH_RECENT, params={"limit": 1})
+            if recent and self.data is original:
+                candidate = detection_to_fields(recent[0], self._base_url)
+                incoming = dt_util.parse_datetime(
+                    candidate["last_detection_time"] or ""
+                )
+                current = dt_util.parse_datetime(data.get("last_detection_time") or "")
+                if current is None or (
+                    incoming is not None
+                    and dt_util.as_utc(incoming) > dt_util.as_utc(current)
+                ):
+                    data.update(candidate)
+        except (TimeoutError, aiohttp.ClientError) as err:
+            _LOGGER.debug("BirdNET-Go recent fetch failed: %s", err)
         if self.data is not original:
             data.update(
                 {k: v for k, v in self.data.items() if k.startswith("last_detection")}
@@ -233,7 +239,6 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise
             except Exception as err:  # noqa: BLE001 — reconnect on anything, log and retry
                 _LOGGER.debug("BirdNET-Go SSE stream error, reconnecting: %s", err)
-            self._needs_backfill = True
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, SSE_RECONNECT_MAX)
 
@@ -273,7 +278,6 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         new_data.update(detection_to_fields(detection, self._base_url))
         new_data["available"] = True
         # async_set_updated_data() reschedules polling on every detection.
-        self._needs_backfill = False
         self.data = new_data
         self.last_update_success = True
         self.async_update_listeners()
