@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+from datetime import datetime
 from importlib import import_module
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -45,3 +47,82 @@ def test_sse_detections_keep_the_pending_rest_poll(tmp_path, monkeypatch):
             await coordinator.async_shutdown()
 
     asyncio.run(exercise_coordinator())
+
+
+@pytest.mark.parametrize("size", [0, 30, 31, 64, 129, 1031])
+def test_daily_complete(size):
+    pytest.importorskip("homeassistant.core")
+    module = import_module("birdnet_go.coordinator")
+    rows = [{"scientific_name": str(i), "count": i + 1} for i in range(size)]
+
+    async def fetch(path, params):
+        assert path == module.API_PATH_DAILY
+        assert set(params) == {"date", "limit"}
+        return rows[: params["limit"]]
+
+    result = asyncio.run(module.BirdNetGoCoordinator._daily(Mock(_get_json=fetch)))  # noqa: SLF001
+    assert result == rows
+    assert (
+        module.daily_to_fields(result, "")["detections_today"] == size * (size + 1) // 2
+    )
+
+
+def test_day_change(monkeypatch):
+    pytest.importorskip("homeassistant.core")
+    module = import_module("birdnet_go.coordinator")
+
+    tz = ZoneInfo("Europe/Warsaw")
+    before = datetime(2026, 12, 22, 23, 59, tzinfo=tz)
+    after = datetime(2026, 12, 23, tzinfo=tz)
+    monkeypatch.setattr(
+        module.dt_util, "now", Mock(side_effect=[before, after, after, after])
+    )
+
+    async def fetch(path, params):
+        return [{"date": params["date"]}]
+
+    assert asyncio.run(module.BirdNetGoCoordinator._daily(Mock(_get_json=fetch))) == [  # noqa: SLF001
+        {"date": "2026-12-23"}
+    ]
+
+
+def test_sse_during_summary_and_disconnect(tmp_path, monkeypatch):
+    core = pytest.importorskip("homeassistant.core")
+    module = import_module("birdnet_go.coordinator")
+    monkeypatch.setattr(
+        import_module("homeassistant.helpers.frame"), "report_usage", Mock()
+    )
+    monkeypatch.setattr(module, "async_get_clientsession", Mock())
+
+    async def run():
+        coordinator = module.BirdNetGoCoordinator(
+            core.HomeAssistant(str(tmp_path)), "https://example.org", True
+        )
+        calls = []
+
+        async def fetch(path, **kwargs):
+            calls.append(path)
+            if path == module.API_PATH_DAILY:
+                return [{"count": 4}]
+            if path == module.API_PATH_SUMMARY:
+                coordinator._handle_sse_event(  # noqa: SLF001
+                    'data: {"commonName":"Sparrow","confidence":0.29}'
+                )
+                raise TimeoutError
+            assert path == module.API_PATH_RECENT
+            return [{"commonName": "Crow", "confidence": 0.96}]
+
+        monkeypatch.setattr(coordinator, "_get_json", fetch)
+        try:
+            coordinator.data = await coordinator._async_update_data()  # noqa: SLF001
+            assert coordinator.data["last_detection"] == "Sparrow"
+            assert coordinator.data["last_detection_confidence"] == 29
+            coordinator._needs_backfill = True  # noqa: SLF001
+            data = await coordinator._async_update_data()  # noqa: SLF001
+            assert data["last_detection"] == "Crow"
+            assert data["detections_today"] == 4
+            assert calls.count(module.API_PATH_SUMMARY) == 1
+        finally:
+            await coordinator.async_shutdown()
+
+    asyncio.run(run())

@@ -94,6 +94,7 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.data: dict[str, Any] = _empty_data()
 
+        self._needs_backfill = True
         self._sse_task: asyncio.Task | None = None
         self._last_summary_fetch: datetime | None = None
         self._daily_failures = 0
@@ -102,17 +103,36 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # REST polling
     # ------------------------------------------------------------------
 
+    async def _daily(self) -> list[dict[str, Any]]:
+        """Request larger prefixes because the daily API ignores offset and page."""
+        for _ in range(2):
+            day = dt_util.now().date()
+            limit = 64
+            while limit <= 65536:
+                rows = await self._get_json(
+                    API_PATH_DAILY, params={"date": day.isoformat(), "limit": limit}
+                )
+                if day != dt_util.now().date():
+                    break
+                if not isinstance(rows, list):
+                    raise aiohttp.ClientPayloadError("Invalid daily response")
+                if len(rows) < limit:
+                    return rows
+                limit *= 2
+            else:
+                raise aiohttp.ClientPayloadError("Daily response still truncated")
+        raise aiohttp.ClientPayloadError("Day changed during retry")
+
     async def _async_update_data(self) -> dict[str, Any]:
-        data = dict(self.data)
+        original = self.data
+        data = dict(original)
 
         # Reachability probe. Only the fast daily endpoint gates availability —
         # if it is unreachable the host is genuinely down and every entity
         # should go unavailable. The heavier/optional fetches below must never
         # do that (see their own handlers).
         try:
-            data.update(
-                daily_to_fields(await self._get_json(API_PATH_DAILY), self._base_url)
-            )
+            data.update(daily_to_fields(await self._daily(), self._base_url))
         except (TimeoutError, aiohttp.ClientError) as err:
             self._daily_failures += 1
             reason = str(err) or type(err).__name__
@@ -125,7 +145,7 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     DAILY_FAILURE_TOLERANCE,
                     reason,
                 )
-                return data
+                return dict(self.data)
             raise UpdateFailed(
                 f"BirdNET-Go host {self._base_url} unreachable: {reason}"
             ) from err
@@ -141,27 +161,32 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_summary_fetch is None
             or (now - self._last_summary_fetch).total_seconds() >= SCAN_INTERVAL_SUMMARY
         ):
+            self._last_summary_fetch = now
             try:
                 data.update(
                     summary_to_fields(
                         await self._get_json(API_PATH_SUMMARY, timeout=SUMMARY_TIMEOUT)
                     )
                 )
-                self._last_summary_fetch = now
             except (TimeoutError, aiohttp.ClientError) as err:
                 _LOGGER.debug(
                     "BirdNET-Go summary fetch failed, keeping last values: %s", err
                 )
 
-        # Fallback for the last-detection fields until the first SSE push lands.
-        # Non-fatal for the same reason: it is only a convenience backfill.
-        if data.get("last_detection") is None:
+        # Reconcile missed pushes after a disconnect. Never roll back an SSE
+        # update received while REST requests (especially summary) were pending.
+        if self.data.get("last_detection") is None or self._needs_backfill:
             try:
                 recent = await self._get_json(API_PATH_RECENT, params={"limit": 1})
-                if recent:
+                if recent and self.data is original:
                     data.update(detection_to_fields(recent[0], self._base_url))
+                    self._needs_backfill = False
             except (TimeoutError, aiohttp.ClientError) as err:
                 _LOGGER.debug("BirdNET-Go recent fetch failed: %s", err)
+        if self.data is not original:
+            data.update(
+                {k: v for k, v in self.data.items() if k.startswith("last_detection")}
+            )
 
         data["available"] = True
         return data
@@ -208,6 +233,7 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise
             except Exception as err:  # noqa: BLE001 — reconnect on anything, log and retry
                 _LOGGER.debug("BirdNET-Go SSE stream error, reconnecting: %s", err)
+            self._needs_backfill = True
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, SSE_RECONNECT_MAX)
 
@@ -247,6 +273,7 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         new_data.update(detection_to_fields(detection, self._base_url))
         new_data["available"] = True
         # async_set_updated_data() reschedules polling on every detection.
+        self._needs_backfill = False
         self.data = new_data
         self.last_update_success = True
         self.async_update_listeners()
