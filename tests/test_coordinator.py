@@ -135,3 +135,45 @@ def test_sse_during_summary_and_disconnect(tmp_path, monkeypatch):
             await coordinator.async_shutdown()
 
     asyncio.run(run())
+
+
+def test_summary_recovers_after_startup_timeout(tmp_path, monkeypatch):
+    core = pytest.importorskip("homeassistant.core")
+    module = import_module("birdnet_go.coordinator")
+    monkeypatch.setattr(
+        import_module("homeassistant.helpers.frame"), "report_usage", Mock()
+    )
+    monkeypatch.setattr(module, "async_get_clientsession", Mock())
+    start = module.dt_util.utcnow()
+
+    async def run():
+        coordinator = module.BirdNetGoCoordinator(
+            core.HomeAssistant(str(tmp_path)), "https://example.org", True
+        )
+        attempts = []
+
+        async def fetch(path, **kwargs):
+            if path == module.API_PATH_SUMMARY:
+                attempts.append(minute)
+                if len(attempts) != 3:
+                    raise module.aiohttp.ClientPayloadError("HTTP 408")
+                return [{"count": 926}]
+            return []
+
+        monkeypatch.setattr(coordinator, "_get_json", fetch)
+        try:
+            for minute in (0, 4, 5, 10, 15, 20, 74, 75, 80):
+                instant = start + module.timedelta(minutes=minute)
+                monkeypatch.setattr(
+                    module.dt_util, "utcnow", Mock(return_value=instant)
+                )
+                coordinator.data = await coordinator._async_update_data()  # noqa: SLF001
+                assert coordinator.data["available"]
+                assert coordinator.data["total_detections"] == (
+                    None if minute < 15 else 926
+                )
+            assert attempts == [0, 5, 15, 75, 80]
+        finally:
+            await coordinator.async_shutdown()
+
+    asyncio.run(run())

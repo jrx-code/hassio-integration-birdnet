@@ -95,7 +95,8 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.data: dict[str, Any] = _empty_data()
 
         self._sse_task: asyncio.Task | None = None
-        self._last_summary_fetch: datetime | None = None
+        self._next_summary_fetch: datetime | None = None
+        self._summary_retry = SCAN_INTERVAL_DAILY
         self._daily_failures = 0
 
     # ------------------------------------------------------------------
@@ -150,17 +151,11 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from err
         self._daily_failures = 0
 
-        # All-time summary is a heavy analytics query (full table scan on large
-        # databases) that can take tens of seconds, especially behind a reverse
-        # proxy. It is refreshed at most hourly and must never take the fast,
-        # always-current daily/real-time data offline: a slow or failing summary
-        # is logged and skipped, keeping the previous values until it recovers.
+        # Cache successful summaries for an hour. On startup a slow database
+        # can time out before any totals exist. Retry on the next regular poll
+        # and back off on repeated errors without scheduling extra requests.
         now = dt_util.utcnow()
-        if (
-            self._last_summary_fetch is None
-            or (now - self._last_summary_fetch).total_seconds() >= SCAN_INTERVAL_SUMMARY
-        ):
-            self._last_summary_fetch = now
+        if self._next_summary_fetch is None or now >= self._next_summary_fetch:
             try:
                 data.update(
                     summary_to_fields(
@@ -168,9 +163,19 @@ class BirdNetGoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                 )
             except (TimeoutError, aiohttp.ClientError) as err:
+                self._next_summary_fetch = now + timedelta(seconds=self._summary_retry)
+                self._summary_retry = min(
+                    SCAN_INTERVAL_SUMMARY, 2 * self._summary_retry
+                )
                 _LOGGER.debug(
                     "BirdNET-Go summary fetch failed, keeping last values: %s", err
                 )
+
+            else:
+                self._next_summary_fetch = now + timedelta(
+                    seconds=SCAN_INTERVAL_SUMMARY
+                )
+                self._summary_retry = SCAN_INTERVAL_DAILY
 
         # A late database commit can skip SSE even on a healthy connection.
         # Reconcile at each poll without replacing a newer or concurrent push.
